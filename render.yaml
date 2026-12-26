@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ersil-server
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: DATA_DIR
+        value: /tmp/ersil-data
+    healthCheckPath: /health

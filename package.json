@@ -1,0 +1,12 @@
+{
+  "name": "ersil-server",
+  "version": "8.0.0",
+  "description": "Cloud & LAN server for Ersil (ارسل) Android app",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
