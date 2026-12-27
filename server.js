@@ -13,7 +13,213 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------- حالة السيرفر ----------
 const users = new Map();   // key -> user
-const tokens = new Map();  // token -> user
+const tokens = new Map();
+const calls = [];
+const rtcSignals = new Map();
+let nextCallId = 1;
+let nextSigId = 1;
+
+function pruneCalls() {
+  const cutoff = Date.now() - 120000;
+  for (let i = calls.length - 1; i >= 0; i--) {
+    if (calls[i].time < cutoff || calls[i].status === 'ended' || calls[i].status === 'rejected') {
+      if (calls[i].time < cutoff - 60000) calls.splice(i, 1);
+    }
+  }
+  for (const [rm, arr] of rtcSignals.entries()) {
+    const kept = arr.filter(x => Date.now() - x.time < 180000);
+    if (kept.length) rtcSignals.set(rm, kept);
+    else rtcSignals.delete(rm);
+  }
+}
+
+const CALL_HTML = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>مكالمة ارسل</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,sans-serif}
+  body{background:#0b1220;color:#f8fafc;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+  #stage{position:relative;flex:1;display:flex;align-items:center;justify-content:center;background:#0f172a}
+  #remote{width:100%;height:100%;object-fit:cover;background:#0f172a}
+  #local{position:absolute;top:14px;left:14px;width:110px;height:155px;object-fit:cover;border-radius:14px;border:2px solid #14b8a6;background:#1e293b;transform:scaleX(-1)}
+  #info{position:absolute;top:16px;right:16px;background:rgba(15,23,42,.78);padding:8px 14px;border-radius:20px;font-size:13px;border:1px solid rgba(255,255,255,.12)}
+  #avatarBox{position:absolute;display:none;flex-direction:column;align-items:center;gap:10px}
+  #avatarBox .circle{width:96px;height:96px;border-radius:50%;background:#0f766e;display:flex;align-items:center;justify-content:center;font-size:40px;box-shadow:0 0 0 12px rgba(20,184,166,.18)}
+  #bar{padding:14px 12px 20px;background:#0b1220;display:flex;justify-content:center;gap:12px;border-top:1px solid #1e293b}
+  button{border:none;border-radius:999px;padding:12px 16px;font-size:15px;color:#fff;background:#1e293b;cursor:pointer;min-width:54px}
+  button.off{background:#475569;opacity:.8}
+  button.end{background:#dc2626;padding:12px 22px;font-weight:700}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="remote" autoplay playsinline></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="avatarBox"><div class="circle">📞</div><div id="peerName" style="font-size:18px;font-weight:700"></div><div id="audioStatus" style="font-size:13px;color:#94a3b8">جارٍ الاتصال...</div></div>
+  <div id="info"><span id="status">جارٍ تهيئة المكالمة...</span></div>
+</div>
+<div id="bar">
+  <button id="btnMic" title="الميكروفون">🎤</button>
+  <button id="btnCam" title="الكاميرا">🎥</button>
+  <button id="btnFlip" title="قلب الكاميرا">🔄</button>
+  <button id="btnEnd" class="end">إنهاء</button>
+</div>
+<script>
+const qs = new URLSearchParams(location.search);
+const token = qs.get('token') || '';
+const room = qs.get('room') || 'default';
+const callType = qs.get('type') === 'audio' ? 'audio' : 'video';
+const peer = qs.get('peer') || 'مستخدم';
+const isInit = qs.get('init') === '1';
+
+const statusEl = document.getElementById('status');
+const audioStatusEl = document.getElementById('audioStatus');
+const remoteV = document.getElementById('remote');
+const localV = document.getElementById('local');
+const avatarBox = document.getElementById('avatarBox');
+document.getElementById('peerName').textContent = peer;
+if (callType === 'audio') {
+  avatarBox.style.display = 'flex';
+  localV.style.display = 'none';
+  document.getElementById('btnCam').style.display = 'none';
+  document.getElementById('btnFlip').style.display = 'none';
+}
+
+let pc = null, localStream = null, since = 0, facing = 'user', micOn = true, camOn = callType === 'video';
+let stopped = false, offerSent = false, callTimer = null, callSecs = 0;
+function startTimer(){ if(callTimer) return; callTimer = setInterval(()=>{ callSecs++; const m=String(Math.floor(callSecs/60)).padStart(2,'0'), s=String(callSecs%60).padStart(2,'0'); setStatus('متصل الآن ' + m + ':' + s); }, 1000); }
+
+function setStatus(s){ statusEl.textContent = s; audioStatusEl.textContent = s; }
+
+async function postSig(obj){
+  const body = new URLSearchParams({ token, room, data: JSON.stringify(obj) });
+  await fetch('/rtc_send', { method:'POST', body });
+}
+
+async function start(){
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: callType === 'video' ? { facingMode: facing } : false
+    });
+    localV.srcObject = localStream;
+  } catch (e) {
+    setStatus('اسمح بصلاحية المايك/الكاميرا');
+    return;
+  }
+  pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ]
+  });
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  pc.ontrack = (ev) => {
+    if (remoteV.srcObject !== ev.streams[0]) {
+      remoteV.srcObject = ev.streams[0];
+      startTimer();
+    }
+  };
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) postSig({ kind: 'ice', candidate: ev.candidate });
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') startTimer();
+    if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') setStatus('انقطع الاتصال، جارٍ المحاولة...');
+  };
+
+  if (isInit && !offerSent) {
+    offerSent = true;
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await postSig({ kind: 'offer', sdp: offer });
+    setStatus('يرن عند الطرف الآخر...');
+  } else {
+    setStatus('جارٍ الربط...');
+    await postSig({ kind: 'ready' });
+  }
+  poll();
+}
+
+async function poll(){
+  if (stopped) return;
+  try {
+    const r = await fetch('/rtc_poll?token=' + encodeURIComponent(token) + '&room=' + encodeURIComponent(room) + '&since=' + since);
+    if (r.ok) {
+      const j = await r.json();
+      for (const s of (j.signals || [])) {
+        since = Math.max(since, s.id);
+        const d = JSON.parse(s.data);
+        if (d.kind === 'ready' && isInit) {
+          const offer = await pc.createOffer({ iceRestart: false });
+          await pc.setLocalDescription(offer);
+          await postSig({ kind: 'offer', sdp: offer });
+        } else if (d.kind === 'offer' && !isInit) {
+          await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          await postSig({ kind: 'answer', sdp: ans });
+          setStatus('تم قبول المكالمة...');
+        } else if (d.kind === 'answer' && isInit) {
+          await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+        } else if (d.kind === 'ice' && d.candidate) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(d.candidate)); } catch(_){}
+        } else if (d.kind === 'bye') {
+          setStatus('تم إنهاء المكالمة');
+          cleanup();
+          return;
+        }
+      }
+    }
+  } catch(_){}
+  setTimeout(poll, 900);
+}
+
+function cleanup(){
+  stopped = true;
+  if (localStream) localStream.getTracks().forEach(t => t.stop());
+  if (callTimer) { clearInterval(callTimer); callTimer = null; }
+  if (pc) pc.close();
+}
+
+document.getElementById('btnMic').onclick = () => {
+  micOn = !micOn;
+  if (localStream) localStream.getAudioTracks().forEach(t => t.enabled = micOn);
+  document.getElementById('btnMic').classList.toggle('off', !micOn);
+  document.getElementById('btnMic').textContent = micOn ? '🎤' : '🔇';
+};
+document.getElementById('btnCam').onclick = () => {
+  camOn = !camOn;
+  if (localStream) localStream.getVideoTracks().forEach(t => t.enabled = camOn);
+  document.getElementById('btnCam').classList.toggle('off', !camOn);
+  document.getElementById('btnCam').textContent = camOn ? '🎥' : '🚫';
+};
+document.getElementById('btnFlip').onclick = async () => {
+  if (!localStream || callType !== 'video') return;
+  facing = facing === 'user' ? 'environment' : 'user';
+  try {
+    const ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false });
+    const newTrack = ns.getVideoTracks()[0];
+    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+    if (sender) await sender.replaceTrack(newTrack);
+    localStream.getVideoTracks().forEach(t => { t.stop(); localStream.removeTrack(t); });
+    localStream.addTrack(newTrack);
+    localV.srcObject = localStream;
+  } catch(_){}
+};
+document.getElementById('btnEnd').onclick = async () => {
+  try { await postSig({ kind: 'bye' }); } catch(_){}
+  cleanup();
+  setStatus('تم إنهاء المكالمة');
+};
+
+start();
+</script>
+</body>
+</html>`;  // token -> user
 let items = [];
 let stories = [];
 let nextId = 1;
@@ -50,6 +256,8 @@ function saveStore() {
       passSalt: u.passSalt,
       token: u.token || '',
       bio: u.bio || '',
+      avatar: u.avatar || '👤',
+      statusText: u.statusText || 'متاح',
       seen: u.seen || 0,
       isAdmin: !!u.isAdmin,
       kicked: !!u.kicked,
@@ -69,7 +277,10 @@ function saveStore() {
       isPost: !!it.isPost,
       pinned: !!it.pinned,
       edited: !!it.edited,
+      room: it.room || 'general',
       replyTo: it.replyTo || '',
+      pollOptions: it.pollOptions || [],
+      pollVotes: it.pollVotes || {},
       replyText: it.replyText || '',
       likes: Array.from(it.likes),
       seenBy: Array.from(it.seenBy),
@@ -99,6 +310,8 @@ function loadStore() {
         passSalt: uo.passSalt || '',
         token: uo.token || '',
         bio: uo.bio || '',
+        avatar: uo.avatar || '👤',
+        statusText: uo.statusText || 'متاح',
         seen: uo.seen || 0,
         typingAt: 0,
         isAdmin: !!uo.isAdmin,
@@ -131,7 +344,10 @@ function loadStore() {
         isPost: !!io.isPost,
         pinned: !!io.pinned,
         edited: !!io.edited,
+        room: io.room || 'general',
         replyTo: io.replyTo || '',
+        pollOptions: Array.isArray(io.pollOptions) ? io.pollOptions : [],
+        pollVotes: (io.pollVotes && typeof io.pollVotes === 'object') ? io.pollVotes : {},
         replyText: io.replyText || '',
         likes: new Set((io.likes || []).map(keyOf).filter(Boolean)),
         seenBy: new Set((io.seenBy || []).map(keyOf).filter(Boolean)),
@@ -192,8 +408,14 @@ function itemJson(it, me) {
     views: it.views || 0,
     pinned: !!it.pinned,
     edited: !!it.edited,
+    room: it.room || 'general',
     replyTo: it.replyTo || '',
     replyText: it.replyText || '',
+    fromAvatar: (users.get(keyOf(it.from)) || {}).avatar || '👤',
+    pollOptions: it.pollOptions || [],
+    pollCounts: (it.pollOptions || []).map((_, idx) => Object.values(it.pollVotes || {}).filter((v) => v === idx).length),
+    pollTotal: Object.keys(it.pollVotes || {}).length,
+    myVote: Object.prototype.hasOwnProperty.call(it.pollVotes || {}, keyOf(me.name)) ? it.pollVotes[keyOf(me.name)] : -1,
     seen: it.seenBy.size > 0,
     likes: it.likes.size,
     liked: it.likes.has(keyOf(me.name)),
@@ -218,7 +440,10 @@ function addItem(from, to, text, fileId, fileName, mime, size, isPost) {
     isPost: !!isPost,
     pinned: false,
     edited: false,
+    room: 'general',
     replyTo: '',
+    pollOptions: [],
+    pollVotes: {},
     replyText: '',
     likes: new Set(),
     seenBy: new Set(),
@@ -408,8 +633,13 @@ const server = http.createServer(async (req, res) => {
     const p = {};
     for (const [k, v] of parsedUrl.searchParams.entries()) p[k] = v;
 
-    if (uri === '/health') {
-      return sendJson(res, { ok: true, app: 'Ersil', version: '8.0', users: users.size });
+    if (uri === '/' || uri === '/health') {
+      return sendJson(res, { ok: true, app: 'Ersil', version: '11.1', users: users.size });
+    }
+
+    if (uri === '/call') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(CALL_HTML);
     }
 
     // رفع الملفات يُبث مباشرة للقرص قبل قراءة form body
@@ -453,6 +683,8 @@ const server = http.createServer(async (req, res) => {
           passHash: hashPass(pass, salt),
           token: '',
           bio: '',
+          avatar: '👤',
+          statusText: 'متاح',
           seen: Date.now(),
           typingAt: 0,
           isAdmin: users.size === 0,
@@ -487,6 +719,8 @@ const server = http.createServer(async (req, res) => {
           if (x === me) continue;
           arr.push({
             name: x.name,
+            avatar: x.avatar || '👤',
+            statusText: x.statusText || 'متاح',
             online: !x.kicked && now - x.seen < 12000,
             kicked: x.kicked,
             isAdmin: x.isAdmin,
@@ -506,6 +740,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, {
           name: t.name,
           bio: t.bio,
+          avatar: t.avatar || '👤',
+          statusText: t.statusText || 'متاح',
           isAdmin: t.isAdmin,
           followers: followersOf(t.name),
           following: t.following.size,
@@ -522,6 +758,35 @@ const server = http.createServer(async (req, res) => {
         else me.following.delete(keyOf(t.name));
         saveStore();
         return sendJson(res, { followers: followersOf(t.name) });
+      }
+      case '/avatar': {
+        const av = clean(p.avatar);
+        me.avatar = (av && av.length <= 8) ? av : '👤';
+        saveStore();
+        return sendJson(res, { avatar: me.avatar });
+      }
+      case '/status': {
+        me.statusText = clean(p.status).slice(0, 24) || 'متاح';
+        saveStore();
+        return sendJson(res, { status: me.statusText });
+      }
+      case '/poll_create': {
+        const q = clean(p.question);
+        const opts = clean(p.options).split('|').map(clean).filter(Boolean).slice(0, 4);
+        if (!q || opts.length < 2) return sendErr(res, 400, 'أدخل السؤال وخيارين على الأقل');
+        const it = addItem(me.name, '', q, '', '', '', 0, true);
+        it.pollOptions = opts;
+        saveStore();
+        return sendJson(res, itemJson(it, me));
+      }
+      case '/vote': {
+        const it = items.find((x) => x.id === toInt(p.id));
+        const choice = toInt(p.choice);
+        if (!it || !it.pollOptions || !it.pollOptions.length) return sendErr(res, 404, 'الاستطلاع غير موجود');
+        if (choice < 0 || choice >= it.pollOptions.length) return sendErr(res, 400, 'خيار غير صالح');
+        it.pollVotes[keyOf(me.name)] = choice;
+        saveStore();
+        return sendJson(res, itemJson(it, me));
       }
       case '/bio': {
         me.bio = clean(p.text).slice(0, 200);
@@ -546,6 +811,7 @@ const server = http.createServer(async (req, res) => {
         if (to === null) return sendErr(res, 404, 'المستخدم غير موجود');
         me.typingAt = 0;
         const it = addItem(me.name, to, t, '', '', '', 0, false);
+        it.room = clean(p.room) || 'general';
         it.replyTo = clean(p.replyTo);
         it.replyText = clean(p.replyText).slice(0, 140);
         saveStore();
@@ -554,6 +820,43 @@ const server = http.createServer(async (req, res) => {
       case '/typing': {
         me.typingAt = Date.now();
         return sendJson(res, { ok: true });
+      }
+      case '/call_start': {
+        pruneCalls();
+        const to = clean(p.to);
+        const type = p.type === 'audio' ? 'audio' : 'video';
+        const room = 'ersil_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        const c = { id: nextCallId++, from: me.name, to, type, room, status: 'ringing', time: Date.now() };
+        calls.push(c);
+        return sendJson(res, c);
+      }
+      case '/call_answer': {
+        const id = toInt(p.id);
+        const action = clean(p.action);
+        const c = calls.find(x => x.id === id);
+        if (c) {
+          if (action === 'accept') c.status = 'active';
+          else if (action === 'reject') c.status = 'rejected';
+          else c.status = 'ended';
+        }
+        return sendJson(res, { ok: true });
+      }
+      case '/rtc_send': {
+        pruneCalls();
+        const room = clean(p.room);
+        const data = p.data == null ? '' : String(p.data);
+        if (!room || !data) return sendErr(res, 400, 'بيانات ناقصة');
+        if (!rtcSignals.has(room)) rtcSignals.set(room, []);
+        rtcSignals.get(room).push({ id: nextSigId++, from: me.name, data, time: Date.now() });
+        return sendJson(res, { ok: true });
+      }
+      case '/rtc_poll': {
+        pruneCalls();
+        const room = clean(p.room);
+        const since = toInt(p.since);
+        const arr = rtcSignals.get(room) || [];
+        const signals = arr.filter(x => x.id > since && x.from.toLowerCase() !== keyOf(me.name));
+        return sendJson(res, { signals });
       }
       case '/poll': {
         const since = toInt(p.since);
@@ -575,7 +878,15 @@ const server = http.createServer(async (req, res) => {
           else if (it.seenBy.size > 0) seenIds.push(it.id);
           if (it.id > since) msgs.push(itemJson(it, me));
         }
-        return sendJson(res, { msgs, typing: typingUsers, seenIds, pinned });
+        pruneCalls();
+        let incomingCall = null;
+        for (let i = calls.length - 1; i >= 0; i--) {
+          const c = calls[i];
+          if (c.status !== 'ringing' || now - c.time > 90000) continue;
+          if (keyOf(c.from) === myKey) continue;
+          if (!c.to || keyOf(c.to) === myKey) { incomingCall = c; break; }
+        }
+        return sendJson(res, { msgs, typing: typingUsers, seenIds, pinned, incomingCall });
       }
       case '/like': {
         const it = items.find((x) => x.id === toInt(p.id));
@@ -708,5 +1019,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Ersil Server v8.0 listening on http://0.0.0.0:${PORT} (data: ${DATA_DIR})`);
+  console.log(`🚀 Ersil Server v10.0 listening on http://0.0.0.0:${PORT} (data: ${DATA_DIR})`);
 });
