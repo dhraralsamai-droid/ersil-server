@@ -8,12 +8,242 @@ const crypto = require('crypto');
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY || '';
+const TURN_URL = (process.env.TURN_URL || '').trim();
+const TURN_USER = (process.env.TURN_USER || '').trim();
+const TURN_PASS = (process.env.TURN_PASS || '').trim();
+const FCM_WEBHOOK_URL = (process.env.FCM_WEBHOOK_URL || '').trim();
+let cloudSaveTimer = null;
+let lastPayload = null;
+
+function hasSupabase() {
+  return !!(SUPABASE_URL && SUPABASE_KEY && typeof fetch === 'function');
+}
+
+function buildIceServers() {
+  const list = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ];
+  if (TURN_URL) {
+    const urls = TURN_URL.split(',').map(s => s.trim()).filter(Boolean);
+    if (urls.length) {
+      const entry = { urls };
+      if (TURN_USER) entry.username = TURN_USER;
+      if (TURN_PASS) entry.credential = TURN_PASS;
+      list.push(entry);
+    }
+  }
+  return list;
+}
+
+function scheduleCloudSave(payload) {
+  if (!hasSupabase()) return;
+  lastPayload = payload;
+  if (cloudSaveTimer) return;
+  cloudSaveTimer = setTimeout(async () => {
+    cloudSaveTimer = null;
+    const snap = lastPayload;
+    if (!snap) return;
+    try {
+      const r = await fetch(`${SUPABASE_URL}/rest/v1/ersil_state`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Prefer': 'resolution=merge-duplicates,return=minimal'
+        },
+        body: JSON.stringify({ id: 1, data: snap, updated_at: new Date().toISOString() })
+      });
+      if (!r.ok) console.warn('Supabase save status:', r.status);
+    } catch (e) {
+      console.warn('Supabase save error:', e.message);
+    }
+  }, 1500);
+}
+
+async function loadCloudStore() {
+  if (!hasSupabase()) return false;
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/ersil_state?id=eq.1&select=data`, {
+      headers: {
+        'apikey': SUPABASE_KEY,
+        'Authorization': `Bearer ${SUPABASE_KEY}`
+      }
+    });
+    if (!r.ok) {
+      console.warn('Supabase load status:', r.status);
+      return false;
+    }
+    const rows = await r.json();
+    if (Array.isArray(rows) && rows[0] && rows[0].data) {
+      applyStoreRaw(rows[0].data);
+      console.log('Loaded state from Supabase (users=' + users.size + ', items=' + items.length + ')');
+      return true;
+    }
+  } catch (e) {
+    console.warn('Supabase load error:', e.message);
+  }
+  return false;
+}
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 // ---------- حالة السيرفر ----------
 const users = new Map();   // key -> user
 const tokens = new Map();
+const authFails = new Map(); // key -> { count, resetAt }
+const reports = [];
+const MODERATION_WEBHOOK_URL = (process.env.MODERATION_WEBHOOK_URL || '').trim();
+
+// AES-256-GCM encryption key (prefer ENC_KEY env var on Render, else generate persistent key in DATA_DIR)
+const ENC_KEY_FILE = path.join(DATA_DIR, '.enc_key');
+function loadEncKey() {
+  if (process.env.ENC_KEY && process.env.ENC_KEY.trim().length >= 8) {
+    return crypto.createHash('sha256').update(process.env.ENC_KEY.trim()).digest();
+  }
+  try {
+    if (fs.existsSync(ENC_KEY_FILE)) {
+      const hex = fs.readFileSync(ENC_KEY_FILE, 'utf8').trim();
+      if (hex.length === 64) return Buffer.from(hex, 'hex');
+    }
+    const k = crypto.randomBytes(32);
+    fs.writeFileSync(ENC_KEY_FILE, k.toString('hex'), { mode: 0o600 });
+    return k;
+  } catch (_) {
+    return crypto.createHash('sha256').update('ersil-fallback-local-key').digest();
+  }
+}
+const ENC_KEY = loadEncKey();
+
+function encField(plain) {
+  if (!plain) return '';
+  const s = String(plain);
+  if (s.startsWith('enc:v1:')) return s;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
+  const ct = Buffer.concat([cipher.update(s, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${ct.toString('base64')}`;
+}
+
+function decField(val) {
+  if (!val) return '';
+  const s = String(val);
+  if (!s.startsWith('enc:v1:')) return s;
+  try {
+    const parts = s.split(':');
+    if (parts.length !== 5) return '';
+    const iv = Buffer.from(parts[2], 'base64');
+    const tag = Buffer.from(parts[3], 'base64');
+    const ct = Buffer.from(parts[4], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  } catch (_) {
+    return '';
+  }
+}
+
+// Arabic + English NSFW / explicit content filter (normalizes diacritics, tatweel, repeated chars)
+const BLOCKED_TERMS = [
+  'سكس', 'إباحي', 'اباحي', 'اباحيه', 'إباحية', 'نيك', 'شرموط', 'شرموطة', 'قحبة', 'قحبه',
+  'كس ', ' كس', 'زبر', 'طيز', 'دياثه', 'دياثة', 'ممحون', 'عاهرة', 'عاهره', 'افلام اباحية',
+  'أفلام إباحية', 'مقاطع سكس', 'صور عارية', 'عاري', 'عارية', 'porn', 'xxx', 'nude', 'nudes',
+  'sex', 'hentai', 'nsfw', 'onlyfans', 'xnxx', 'xvideos', 'pornhub', 'fuck', 'boobs', 'pussy', 'dick'
+];
+
+function normalizeForFilter(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '') // remove Arabic diacritics & tatweel
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/(.)\1{2,}/g, '$1$1')
+    .replace(/[._\-*\/]+/g, '');
+}
+
+function isExplicitContent(text) {
+  if (!text) return false;
+  const raw = ' ' + String(text).toLowerCase() + ' ';
+  const norm = ' ' + normalizeForFilter(text) + ' ';
+  for (const term of BLOCKED_TERMS) {
+    const nt = normalizeForFilter(term).trim();
+    if (!nt) continue;
+    if (nt.length <= 3) {
+      if (norm.includes(' ' + nt + ' ') || raw.includes(' ' + nt + ' ')) return true;
+    } else if (norm.includes(nt) || raw.includes(term.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkContentOrStrike(res, me, text) {
+  if (!isExplicitContent(text)) return true;
+  me.violations = (me.violations || 0) + 1;
+  if (me.violations >= 3 && !me.isAdmin) {
+    me.kicked = true;
+    if (Array.isArray(me.tokens)) for (const tk of me.tokens) tokens.delete(tk);
+    me.tokens = [];
+    if (me.token) tokens.delete(me.token);
+    me.token = '';
+    saveStore();
+    sendErr(res, 403, 'تم حظرك تلقائياً بسبب تكرار نشر محتوى مخالف لسياسة الأمان.');
+    return false;
+  }
+  saveStore();
+  sendErr(res, 400, `تم حظر المحتوى لمخالفته سياسة الأمان (تحذير ${me.violations}/3).`);
+  return false;
+}
+
+function safeEqualHex(a, b) {
+  try {
+    const ba = Buffer.from(String(a || ''), 'utf8');
+    const bb = Buffer.from(String(b || ''), 'utf8');
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  } catch (_) {
+    return false;
+  }
+}
+
+function checkRateLimit(k) {
+  const rec = authFails.get(k);
+  if (!rec) return true;
+  if (Date.now() > rec.resetAt) { authFails.delete(k); return true; }
+  return rec.count < 5;
+}
+
+function recordAuthFail(k) {
+  const now = Date.now();
+  const rec = authFails.get(k);
+  if (!rec || now > rec.resetAt) authFails.set(k, { count: 1, resetAt: now + 5 * 60 * 1000 });
+  else rec.count++;
+}
+
+function attachToken(u, tok) {
+  if (!Array.isArray(u.tokens)) u.tokens = u.token ? [u.token] : [];
+  if (!u.tokens.includes(tok)) u.tokens.push(tok);
+  while (u.tokens.length > 5) {
+    const old = u.tokens.shift();
+    tokens.delete(old);
+  }
+  u.token = tok;
+  tokens.set(tok, u);
+}
+
+process.on('uncaughtException', (err) => console.error('uncaughtException:', err && err.message));
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err && err.message));
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    try { saveStore(); } catch (_) {}
+    process.exit(0);
+  });
+}
 const calls = [];
 const rtcSignals = new Map();
 let nextCallId = 1;
@@ -111,10 +341,7 @@ async function start(){
     return;
   }
   pc = new RTCPeerConnection({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' }
-    ]
+    iceServers: __ERSIL_ICE_SERVERS__
   });
   localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
   pc.ontrack = (ev) => {
@@ -222,7 +449,70 @@ start();
 </html>`;  // token -> user
 let items = [];
 let stories = [];
+const DEFAULT_ROOMS = [
+  { name: 'general', label: '#العامة', pin: '', creator: 'system' },
+  { name: 'videos', label: '#فيديو', pin: '', creator: 'system' },
+  { name: 'news', label: '#أخبار', pin: '', creator: 'system' },
+  { name: 'study', label: '#دراسة', pin: '', creator: 'system' },
+];
+let customRooms = [];
+
+function allRoomsList() {
+  return [...DEFAULT_ROOMS, ...customRooms].map(r => ({
+    name: r.name,
+    label: r.label,
+    hasPin: !!r.pin,
+    creator: r.creator || 'system',
+    isDefault: r.creator === 'system',
+  }));
+}
+
+function pruneExpiredItems() {
+  const now = Date.now();
+  let changed = false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.expiresAt && it.expiresAt > 0 && now >= it.expiresAt) {
+      if (it.fileId) {
+        try { fs.unlinkSync(path.join(DATA_DIR, it.fileId)); } catch (_) {}
+      }
+      items.splice(i, 1);
+      changed = true;
+    }
+  }
+  if (changed) saveStore();
+}
+setInterval(pruneExpiredItems, 30000);
+
+function firePushWebhook(toUser, title, body, kind, extra) {
+  if (!FCM_WEBHOOK_URL || typeof fetch !== 'function') return;
+  const targets = [];
+  if (toUser) {
+    const u = users.get(keyOf(toUser));
+    if (u && u.fcmToken) targets.push({ user: u.name, token: u.fcmToken });
+  } else {
+    for (const u of users.values()) {
+      if (u.fcmToken && !u.kicked) targets.push({ user: u.name, token: u.fcmToken });
+    }
+  }
+  if (!targets.length) return;
+  fetch(FCM_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ app: 'Ersil', kind, title, body, targets, extra: extra || {} })
+  }).catch(() => {});
+}
 let nextId = 1;
+let nextErsilId = 1001;
+function makeDefaultHandle(name, eid) {
+  const cleaned = String(name || '').toLowerCase().replace(/[^a-z0-9_]/g, '');
+  return cleaned.length >= 3 ? cleaned : ('user' + eid);
+}
+function ensureUserIds(u) {
+  if (!u.ersilId || u.ersilId < 1000) u.ersilId = nextErsilId++;
+  if (u.ersilId >= nextErsilId) nextErsilId = u.ersilId + 1;
+  if (!u.handle) u.handle = makeDefaultHandle(u.name, u.ersilId);
+}
 let groupPin = (process.env.GROUP_PIN || '').trim();
 
 const clean = (s) => (s == null ? '' : String(s).trim());
@@ -241,7 +531,15 @@ const hashPass = (pass, salt) =>
 
 function pruneStories() {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  stories = stories.filter((st) => st.time >= cutoff);
+  const kept = [];
+  for (const st of stories) {
+    if (st.time >= cutoff) {
+      kept.push(st);
+    } else if (st.fileId) {
+      try { fs.unlinkSync(path.join(DATA_DIR, st.fileId)); } catch (_) {}
+    }
+  }
+  stories = kept;
 }
 
 function saveStore() {
@@ -249,26 +547,33 @@ function saveStore() {
   const tmp = `${STORE_FILE}.tmp`;
   const payload = {
     nextId,
+    nextErsilId,
     groupPin,
     users: Array.from(users.values()).map((u) => ({
       name: u.name,
       passHash: u.passHash,
       passSalt: u.passSalt,
       token: u.token || '',
-      bio: u.bio || '',
+      tokens: Array.isArray(u.tokens) ? u.tokens : (u.token ? [u.token] : []),
+      bio: encField(u.bio || ''),
+      ersilId: u.ersilId || 0,
+      handle: u.handle || '',
       avatar: u.avatar || '👤',
       statusText: u.statusText || 'متاح',
+      fcmToken: u.fcmToken || '',
       seen: u.seen || 0,
       isAdmin: !!u.isAdmin,
       kicked: !!u.kicked,
+      violations: u.violations || 0,
       following: Array.from(u.following),
+      blocked: Array.from(u.blocked || []),
     })),
     items: items.map((it) => ({
       id: it.id,
       views: it.views || 0,
       from: it.from,
       to: it.to || '',
-      text: it.text || '',
+      text: encField(it.text || ''),
       fileId: it.fileId || '',
       fileName: it.fileName || '',
       mime: it.mime || '',
@@ -278,26 +583,30 @@ function saveStore() {
       pinned: !!it.pinned,
       edited: !!it.edited,
       room: it.room || 'general',
+    expiresAt: it.expiresAt || 0,
+      expiresAt: it.expiresAt || 0,
       replyTo: it.replyTo || '',
       pollOptions: it.pollOptions || [],
       pollVotes: it.pollVotes || {},
-      replyText: it.replyText || '',
+      replyText: encField(it.replyText || ''),
       likes: Array.from(it.likes),
       seenBy: Array.from(it.seenBy),
       comments: it.comments || [],
       reactions: reactionsRaw(it),
     })),
     stories,
+    customRooms,
   };
   fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
   fs.renameSync(tmp, STORE_FILE);
+  scheduleCloudSave(payload);
 }
 
-function loadStore() {
-  if (!fs.existsSync(STORE_FILE)) return;
-  try {
-    const raw = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+function applyStoreRaw(raw) {
+  if (!raw || typeof raw !== 'object') return;
+  users.clear(); tokens.clear(); items.length = 0; stories.length = 0;
     nextId = Math.max(1, raw.nextId || 1);
+    nextErsilId = Math.max(1001, raw.nextErsilId || 1001);
     if (!process.env.GROUP_PIN && typeof raw.groupPin === 'string') {
       groupPin = raw.groupPin;
     }
@@ -309,14 +618,19 @@ function loadStore() {
         passHash: uo.passHash || '',
         passSalt: uo.passSalt || '',
         token: uo.token || '',
-        bio: uo.bio || '',
+        bio: decField(uo.bio || ''),
+        ersilId: uo.ersilId || 0,
+        handle: uo.handle || '',
         avatar: uo.avatar || '👤',
         statusText: uo.statusText || 'متاح',
+        fcmToken: uo.fcmToken || '',
         seen: uo.seen || 0,
         typingAt: 0,
         isAdmin: !!uo.isAdmin,
         kicked: !!uo.kicked,
+        violations: uo.violations || 0,
         following: new Set((uo.following || []).map(keyOf).filter(Boolean)),
+        blocked: new Set((uo.blocked || []).map(keyOf).filter(Boolean)),
       };
       users.set(keyOf(name), u);
       if (u.token && !u.kicked) tokens.set(u.token, u);
@@ -335,7 +649,7 @@ function loadStore() {
         views: io.views || 0,
         from: io.from || '',
         to: io.to || '',
-        text: io.text || '',
+        text: decField(io.text || ''),
         fileId: io.fileId || '',
         fileName: io.fileName || '',
         mime: io.mime || '',
@@ -345,10 +659,11 @@ function loadStore() {
         pinned: !!io.pinned,
         edited: !!io.edited,
         room: io.room || 'general',
+        expiresAt: io.expiresAt || 0,
         replyTo: io.replyTo || '',
         pollOptions: Array.isArray(io.pollOptions) ? io.pollOptions : [],
         pollVotes: (io.pollVotes && typeof io.pollVotes === 'object') ? io.pollVotes : {},
-        replyText: io.replyText || '',
+        replyText: decField(io.replyText || ''),
         likes: new Set((io.likes || []).map(keyOf).filter(Boolean)),
         seenBy: new Set((io.seenBy || []).map(keyOf).filter(Boolean)),
         comments: Array.isArray(io.comments) ? io.comments : [],
@@ -358,7 +673,15 @@ function loadStore() {
       if (it.id >= nextId) nextId = it.id + 1;
     }
     stories = Array.isArray(raw.stories) ? raw.stories : [];
+    customRooms = Array.isArray(raw.customRooms) ? raw.customRooms : [];
     pruneStories();
+}
+
+function loadStore() {
+  if (!fs.existsSync(STORE_FILE)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    applyStoreRaw(raw);
   } catch (err) {
     console.error('Failed to load store:', err.message);
   }
@@ -628,18 +951,33 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const uri = parsedUrl.pathname;
     const p = {};
     for (const [k, v] of parsedUrl.searchParams.entries()) p[k] = v;
 
     if (uri === '/' || uri === '/health') {
-      return sendJson(res, { ok: true, app: 'Ersil', version: '11.1', users: users.size });
+      return sendJson(res, {
+        ok: true,
+        app: 'Ersil',
+        version: '19.0',
+        encryption: 'AES-256-GCM',
+        moderationEnabled: true,
+        uptimeSec: Math.floor(process.uptime()),
+        roomsCount: customRooms.length + 4,
+        users: users.size,
+        dbMode: hasSupabase() ? 'supabase' : 'local',
+        turnEnabled: !!TURN_URL,
+        fcmEnabled: !!FCM_WEBHOOK_URL
+      });
     }
 
     if (uri === '/call') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      return res.end(CALL_HTML);
+      return res.end(CALL_HTML.replace('__ERSIL_ICE_SERVERS__', JSON.stringify(buildIceServers())));
     }
 
     // رفع الملفات يُبث مباشرة للقرص قبل قراءة form body
@@ -650,6 +988,23 @@ const server = http.createServer(async (req, res) => {
       const id = crypto.randomUUID().replace(/-/g, '');
       const dst = path.join(DATA_DIR, id);
       const size = await saveMultipartFile(req, dst);
+      if (p.kind === 'story') {
+        pruneStories();
+        stories.push({
+          id: nextId++,
+          from: me.name,
+          text: clean(p.text).slice(0, 280),
+          fileId: id,
+          fileName: safeFileName(p.name),
+          mime: clean(p.mime) || 'image/jpeg',
+          size,
+          bg: clean(p.bg) || '',
+          views: [],
+          time: Date.now()
+        });
+        saveStore();
+        return sendJson(res, { ok: true, fileId: id });
+      }
       const isPost = p.kind === 'post';
       const to = isPost ? '' : resolveTo(p.to);
       if (to === null) {
@@ -672,17 +1027,23 @@ const server = http.createServer(async (req, res) => {
       const pin = clean(p.pin);
       if (!name || !pass) return sendErr(res, 400, 'أدخل الاسم وكلمة السر');
       if (name.length > 20) return sendErr(res, 400, 'الاسم أطول من 20 حرفاً');
+      const rlKey = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'ip') + '|' + keyOf(name);
+      if (!checkRateLimit(rlKey)) return sendErr(res, 429, 'محاولات دخول كثيرة، انتظر 5 دقائق ثم أعد المحاولة');
       let u = users.get(keyOf(name));
       if (u && u.kicked) return sendErr(res, 403, 'تم طردك من المجموعة');
-      if (groupPin && groupPin !== pin) return sendErr(res, 403, 'رمز المجموعة (PIN) غير صحيح');
+      if (groupPin && groupPin !== pin) { recordAuthFail(rlKey); return sendErr(res, 403, 'رمز المجموعة (PIN) غير صحيح'); }
       if (!u) {
+        if (pass.length < 4) return sendErr(res, 400, 'كلمة السر يجب أن تكون 4 أحرف على الأقل');
         const salt = makeSalt();
         u = {
           name,
           passSalt: salt,
           passHash: hashPass(pass, salt),
           token: '',
+          tokens: [],
           bio: '',
+          ersilId: 0,
+          handle: '',
           avatar: '👤',
           statusText: 'متاح',
           seen: Date.now(),
@@ -690,17 +1051,20 @@ const server = http.createServer(async (req, res) => {
           isAdmin: users.size === 0,
           kicked: false,
           following: new Set(),
+          blocked: new Set(),
         };
         users.set(keyOf(name), u);
-      } else if (u.passHash !== hashPass(pass, u.passSalt)) {
+      } else if (!safeEqualHex(u.passHash, hashPass(pass, u.passSalt))) {
+        recordAuthFail(rlKey);
         return sendErr(res, 403, 'كلمة السر خاطئة');
       }
-      if (u.token) tokens.delete(u.token);
-      u.token = crypto.randomUUID();
+      ensureUserIds(u);
+      authFails.delete(rlKey);
+      const newTok = crypto.randomUUID();
+      attachToken(u, newTok);
       u.seen = Date.now();
-      tokens.set(u.token, u);
       saveStore();
-      return sendJson(res, { token: u.token, name: u.name, isAdmin: u.isAdmin, hasPin: !!groupPin });
+      return sendJson(res, { token: newTok, name: u.name, ersilId: u.ersilId, handle: u.handle, avatar: u.avatar || '👤', statusText: u.statusText || 'متاح', isAdmin: u.isAdmin, hasPin: !!groupPin });
     }
 
     const me = tokens.get(clean(p.token));
@@ -712,6 +1076,34 @@ const server = http.createServer(async (req, res) => {
     }
 
     switch (uri) {
+      case '/handle': {
+        ensureUserIds(me);
+        const h = clean(p.handle).toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9_]/g, '');
+        if (h.length < 3 || h.length > 20) return sendErr(res, 400, 'المعرف يجب أن يكون 3-20 حرفاً إنجليزياً أو أرقاماً');
+        if (!checkContentOrStrike(res, me, h)) return;
+        for (const u of users.values()) {
+          if (u !== me && (u.handle || '').toLowerCase() === h) return sendErr(res, 409, 'المعرف محجوز لمستخدم آخر');
+        }
+        me.handle = h;
+        saveStore();
+        return sendJson(res, { ok: true, handle: me.handle, ersilId: me.ersilId });
+      }
+      case '/find_user': {
+        const q = clean(p.q).toLowerCase().replace(/^[@#]+/, '');
+        if (!q) return sendErr(res, 400, 'أدخل الاسم أو @المعرف أو #الرقم');
+        const matches = [];
+        for (const x of users.values()) {
+          ensureUserIds(x);
+          if (
+            String(x.ersilId) === q ||
+            (x.handle || '').toLowerCase().includes(q) ||
+            (x.name || '').toLowerCase().includes(q)
+          ) {
+            matches.push({ name: x.name, ersilId: x.ersilId, handle: x.handle, avatar: x.avatar || '👤', statusText: x.statusText || 'متاح', online: !x.kicked && Date.now() - x.seen < 25000 });
+          }
+        }
+        return sendJson(res, { users: matches });
+      }
       case '/users': {
         const now = Date.now();
         const arr = [];
@@ -719,9 +1111,12 @@ const server = http.createServer(async (req, res) => {
           if (x === me) continue;
           arr.push({
             name: x.name,
+            ersilId: (ensureUserIds(x), x.ersilId),
+            handle: x.handle,
             avatar: x.avatar || '👤',
             statusText: x.statusText || 'متاح',
-            online: !x.kicked && now - x.seen < 12000,
+            online: !x.kicked && now - x.seen < 25000,
+            lastSeen: x.seen || 0,
             kicked: x.kicked,
             isAdmin: x.isAdmin,
             following: me.following.has(keyOf(x.name)),
@@ -766,11 +1161,13 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, { avatar: me.avatar });
       }
       case '/status': {
+        if (!checkContentOrStrike(res, me, clean(p.status))) return;
         me.statusText = clean(p.status).slice(0, 24) || 'متاح';
         saveStore();
         return sendJson(res, { status: me.statusText });
       }
       case '/poll_create': {
+        if (!checkContentOrStrike(res, me, clean(p.question) + ' ' + clean(p.options))) return;
         const q = clean(p.question);
         const opts = clean(p.options).split('|').map(clean).filter(Boolean).slice(0, 4);
         if (!q || opts.length < 2) return sendErr(res, 400, 'أدخل السؤال وخيارين على الأقل');
@@ -789,6 +1186,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, itemJson(it, me));
       }
       case '/bio': {
+        if (!checkContentOrStrike(res, me, clean(p.bio))) return;
         me.bio = clean(p.text).slice(0, 200);
         saveStore();
         return sendJson(res, { ok: true });
@@ -807,11 +1205,15 @@ const server = http.createServer(async (req, res) => {
       case '/send': {
         const t = clean(p.text);
         if (!t) return sendErr(res, 400, 'رسالة فارغة');
+        if (!checkContentOrStrike(res, me, t)) return;
         const to = resolveTo(p.to);
         if (to === null) return sendErr(res, 404, 'المستخدم غير موجود');
         me.typingAt = 0;
         const it = addItem(me.name, to, t, '', '', '', 0, false);
         it.room = clean(p.room) || 'general';
+        const ttlSec = toInt(p.ttl);
+        if (ttlSec > 0) it.expiresAt = Date.now() + Math.min(ttlSec, 604800) * 1000;
+        if (to && keyOf(to) !== keyOf(me.name)) firePushWebhook(to, me.name, t, 'message', { room: it.room });
         it.replyTo = clean(p.replyTo);
         it.replyText = clean(p.replyText).slice(0, 140);
         saveStore();
@@ -821,6 +1223,11 @@ const server = http.createServer(async (req, res) => {
         me.typingAt = Date.now();
         return sendJson(res, { ok: true });
       }
+      case '/fcm_token': {
+        me.fcmToken = clean(p.fcmToken);
+        saveStore();
+        return sendJson(res, { ok: true, fcmEnabled: !!FCM_WEBHOOK_URL });
+      }
       case '/call_start': {
         pruneCalls();
         const to = clean(p.to);
@@ -828,6 +1235,7 @@ const server = http.createServer(async (req, res) => {
         const room = 'ersil_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
         const c = { id: nextCallId++, from: me.name, to, type, room, status: 'ringing', time: Date.now() };
         calls.push(c);
+        firePushWebhook(to, me.name, type === 'audio' ? 'مكالمة صوتية واردة' : 'مكالمة فيديو واردة', 'call', { callId: c.id, room: c.room, type });
         return sendJson(res, c);
       }
       case '/call_answer': {
@@ -858,7 +1266,84 @@ const server = http.createServer(async (req, res) => {
         const signals = arr.filter(x => x.id > since && x.from.toLowerCase() !== keyOf(me.name));
         return sendJson(res, { signals });
       }
+      case '/logout': {
+        const tok = clean(p.token);
+        if (tok) {
+          tokens.delete(tok);
+          if (Array.isArray(me.tokens)) me.tokens = me.tokens.filter(x => x !== tok);
+          if (me.token === tok) me.token = (me.tokens && me.tokens[0]) || '';
+          saveStore();
+        }
+        return sendJson(res, { ok: true });
+      }
+      case '/session_check': {
+        ensureUserIds(me);
+        return sendJson(res, { ok: true, name: me.name, ersilId: me.ersilId, handle: me.handle, avatar: me.avatar || '👤', statusText: me.statusText || 'متاح', isAdmin: !!me.isAdmin, hasPin: !!groupPin });
+      }
+      case '/change_pass': {
+        const oldP = p.oldPass == null ? '' : String(p.oldPass);
+        const newP = p.newPass == null ? '' : String(p.newPass);
+        if (!oldP || !newP) return sendErr(res, 400, 'أدخل كلمة السر القديمة والجديدة');
+        if (newP.length < 4) return sendErr(res, 400, 'كلمة السر الجديدة يجب أن تكون 4 أحرف على الأقل');
+        if (!safeEqualHex(me.passHash, hashPass(oldP, me.passSalt))) return sendErr(res, 403, 'كلمة السر القديمة غير صحيحة');
+        const newSalt = makeSalt();
+        me.passSalt = newSalt;
+        me.passHash = hashPass(newP, newSalt);
+        // Revoke old tokens and issue fresh one
+        if (Array.isArray(me.tokens)) for (const tk of me.tokens) tokens.delete(tk);
+        me.tokens = [];
+        const fresh = crypto.randomUUID();
+        attachToken(me, fresh);
+        saveStore();
+        return sendJson(res, { ok: true, token: fresh });
+      }
+      case '/block': {
+        const t = keyOf(p.user);
+        if (!t || t === keyOf(me.name)) return sendErr(res, 400, 'مستخدم غير صالح');
+        if (!me.blocked) me.blocked = new Set();
+        if (clean(p.on) === '0') me.blocked.delete(t);
+        else me.blocked.add(t);
+        saveStore();
+        return sendJson(res, { ok: true, blocked: Array.from(me.blocked) });
+      }
+      case '/blocked': {
+        return sendJson(res, { blocked: Array.from(me.blocked || []) });
+      }
+      case '/rooms': {
+        return sendJson(res, { rooms: allRoomsList() });
+      }
+      case '/room_create': {
+        if (!checkContentOrStrike(res, me, clean(p.name) + ' ' + clean(p.label))) return;
+        const rawName = clean(p.name).replace(/[^a-zA-Z0-9_\u0600-\u06FF-]/g, '').slice(0, 20);
+        const label = clean(p.label).slice(0, 22) || ('#' + rawName);
+        const pin = clean(p.pin).slice(0, 12);
+        if (!rawName) return sendErr(res, 400, 'أدخل اسم الغرفة');
+        const exists = [...DEFAULT_ROOMS, ...customRooms].some(r => keyOf(r.name) === keyOf(rawName));
+        if (exists) return sendErr(res, 409, 'الغرفة موجودة مسبقاً');
+        const nr = { name: rawName, label: label.startsWith('#') ? label : ('#' + label), pin, creator: me.name };
+        customRooms.push(nr);
+        saveStore();
+        return sendJson(res, { ok: true, room: { name: nr.name, label: nr.label, hasPin: !!nr.pin, creator: nr.creator, isDefault: false }, rooms: allRoomsList() });
+      }
+      case '/room_delete': {
+        const rn = keyOf(clean(p.name));
+        const idx = customRooms.findIndex(r => keyOf(r.name) === rn);
+        if (idx < 0) return sendErr(res, 404, 'الغرفة غير موجودة أو افتراضية');
+        if (!me.isAdmin && keyOf(customRooms[idx].creator) !== keyOf(me.name)) return sendErr(res, 403, 'للمشرف أو منشئ الغرفة فقط');
+        customRooms.splice(idx, 1);
+        saveStore();
+        return sendJson(res, { ok: true, rooms: allRoomsList() });
+      }
+      case '/room_join': {
+        const rn = keyOf(clean(p.name));
+        const pin = clean(p.pin);
+        const rm = [...DEFAULT_ROOMS, ...customRooms].find(r => keyOf(r.name) === rn);
+        if (!rm) return sendErr(res, 404, 'الغرفة غير موجودة');
+        if (rm.pin && rm.pin !== pin) return sendErr(res, 403, 'رمز الغرفة غير صحيح');
+        return sendJson(res, { ok: true, name: rm.name, label: rm.label });
+      }
       case '/poll': {
+        pruneExpiredItems();
         const since = toInt(p.since);
         const now = Date.now();
         const myKey = keyOf(me.name);
@@ -873,6 +1358,7 @@ const server = http.createServer(async (req, res) => {
           if (it.isPost) continue;
           const visible = !it.to || it.to.toLowerCase() === myKey || it.from.toLowerCase() === myKey;
           if (!visible) continue;
+          if (me.blocked && me.blocked.has(keyOf(it.from))) continue;
           if (it.pinned) pinned.push(itemJson(it, me));
           if (it.from.toLowerCase() !== myKey) it.seenBy.add(myKey);
           else if (it.seenBy.size > 0) seenIds.push(it.id);
@@ -904,6 +1390,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, { views: it.views });
       }
       case '/comment': {
+        if (!checkContentOrStrike(res, me, clean(p.text))) return;
         const t = clean(p.text).slice(0, 500);
         if (!t) return sendErr(res, 400, 'التعليق فارغ');
         const it = items.find((x) => x.id === toInt(p.id));
@@ -926,6 +1413,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, itemJson(it, me));
       }
       case '/edit': {
+        if (!checkContentOrStrike(res, me, clean(p.text))) return;
         const t = clean(p.text);
         if (!t) return sendErr(res, 400, 'النص فارغ');
         const it = items.find((x) => x.id === toInt(p.id));
@@ -964,14 +1452,79 @@ const server = http.createServer(async (req, res) => {
       case '/story': {
         const t = clean(p.text).slice(0, 280);
         if (!t) return sendErr(res, 400, 'الحالة فارغة');
+        if (!checkContentOrStrike(res, me, t)) return;
         pruneStories();
-        stories.push({ from: me.name, text: t, time: Date.now() });
+        stories.push({
+          id: nextId++,
+          from: me.name,
+          text: t,
+          fileId: '',
+          fileName: '',
+          mime: '',
+          size: 0,
+          bg: clean(p.bg) || '#0F766E',
+          views: [],
+          time: Date.now()
+        });
         saveStore();
         return sendJson(res, { ok: true });
       }
+      case '/story_view': {
+        const sid = toInt(p.id);
+        const st = stories.find(x => x.id === sid);
+        if (st) {
+          if (!Array.isArray(st.views)) st.views = [];
+          const mk = keyOf(me.name);
+          if (keyOf(st.from) !== mk && !st.views.includes(mk)) {
+            st.views.push(mk);
+            saveStore();
+          }
+          return sendJson(res, { ok: true, viewsCount: st.views.length });
+        }
+        return sendJson(res, { ok: true, viewsCount: 0 });
+      }
       case '/stories': {
         pruneStories();
-        return sendJson(res, { stories: stories.slice().reverse() });
+        const out = stories.slice().reverse().map(st => ({
+          id: st.id || 0,
+          from: st.from,
+          text: st.text || '',
+          fileId: st.fileId || '',
+          fileName: st.fileName || '',
+          mime: st.mime || '',
+          bg: st.bg || '#0F766E',
+          viewsCount: Array.isArray(st.views) ? st.views.length : 0,
+          viewers: Array.isArray(st.views) ? st.views : [],
+          time: st.time || 0
+        }));
+        return sendJson(res, { stories: out });
+      }
+      case '/admin/clear_room': {
+        if (!me.isAdmin) return sendErr(res, 403, 'للمضيف فقط');
+        const rm = clean(p.room) || 'general';
+        let removed = 0;
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (!items[i].isPost && (items[i].room || 'general') === rm) {
+            if (items[i].fileId) {
+              try { fs.unlinkSync(path.join(DATA_DIR, items[i].fileId)); } catch (_) {}
+            }
+            items.splice(i, 1);
+            removed++;
+          }
+        }
+        saveStore();
+        return sendJson(res, { ok: true, removed });
+      }
+      case '/report': {
+        const rid = toInt(p.id);
+        const reason = clean(p.reason).slice(0, 120) || 'محتوى غير لائق';
+        reports.push({ id: rid, by: me.name, reason, time: Date.now() });
+        if (reports.length > 200) reports.shift();
+        return sendJson(res, { ok: true });
+      }
+      case '/admin/reports': {
+        if (!me.isAdmin) return sendErr(res, 403, 'للمضيف فقط');
+        return sendJson(res, { reports: reports.slice().reverse() });
       }
       case '/admin/stats': {
         if (!me.isAdmin) return sendErr(res, 403, 'للمضيف فقط');
@@ -1018,6 +1571,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+loadCloudStore().finally(() => server.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Ersil Server v10.0 listening on http://0.0.0.0:${PORT} (data: ${DATA_DIR})`);
-});
+}));
